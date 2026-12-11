@@ -2,6 +2,12 @@
 
 A lightweight desktop snipping tool for Linux Mint, built with Rust and GTK4.
 
+## Screenshots
+
+![Snippit home screen](screenshots/home.png)
+
+![Region capture preview with save, copy, and retake actions](screenshots/region-preview.png)
+
 Snippit currently supports full-screen capture and X11 region selection with draggable
 corner and edge handles. Captures can be previewed, copied to the clipboard, or saved
 as PNG. The preview also allows taking another screenshot.
