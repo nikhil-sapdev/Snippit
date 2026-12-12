@@ -1,23 +1,132 @@
 mod capture;
 mod selector;
 
-use std::rc::Rc;
+use std::{cell::RefCell, ffi::CString, rc::Rc, time::Duration};
 
+use gtk::glib::translate::ToGlibPtr;
 use gtk::prelude::*;
 use gtk::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Label, Orientation,
-    gdk,
+    gdk, gio, glib,
 };
 
 const APP_ID: &str = "io.github.snippit.Screenshot";
+// Allow the X11 compositor time to remove the hidden windows before capture.
+const CAPTURE_HIDE_DELAY: Duration = Duration::from_millis(200);
 
-fn main() {
-    let app = Application::builder().application_id(APP_ID).build();
-    app.connect_activate(build_window);
-    app.run();
+fn main() -> glib::ExitCode {
+    let app = Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+    for (name, description) in [
+        ("area", "Capture a selected area"),
+        ("fullscreen", "Capture the full screen"),
+    ] {
+        app.add_main_option(
+            name,
+            glib::Char(0),
+            glib::OptionFlags::NONE,
+            glib::OptionArg::None,
+            description,
+            None,
+        );
+    }
+
+    let home = Rc::new(RefCell::new(None));
+    let activate_home = home.clone();
+    app.connect_activate(move |app| {
+        let already_created = activate_home.borrow().is_some();
+        let home = ensure_home(app, &activate_home);
+        if let Some(window) = app.active_window().filter(|window| window.is_visible()) {
+            window.present();
+        } else if !already_created || home.window.is_visible() {
+            home.window.present();
+        }
+    });
+    app.connect_command_line(move |app, command| {
+        let options = command.options_dict();
+        let mode = match capture_mode(
+            options.contains("area"),
+            options.contains("fullscreen"),
+            command.arguments().len() > 1,
+        ) {
+            Ok(mode) => mode,
+            Err(error) => {
+                command_error(command, error);
+                return glib::ExitCode::FAILURE;
+            }
+        };
+        let Some(mode) = mode else {
+            app.activate();
+            return glib::ExitCode::SUCCESS;
+        };
+
+        if let Some(existing) = home.borrow().as_ref() {
+            if !existing.window.is_visible() || app.windows().len() > 1 {
+                command_error(
+                    command,
+                    "Finish the current capture before starting another.",
+                );
+                return glib::ExitCode::FAILURE;
+            }
+        }
+        let home = ensure_home(app, &home);
+        match mode {
+            CaptureMode::Area => open_area_selector(app, &home.window, &home.status),
+            CaptureMode::Fullscreen => capture_full_screen(app, &home.window, &home.status),
+        }
+        glib::ExitCode::SUCCESS
+    });
+    app.run()
 }
 
-fn build_window(app: &Application) {
+fn command_error(command: &gio::ApplicationCommandLine, message: &str) {
+    let message = CString::new(message).expect("command error contains a null byte");
+    // The literal format and CString stay valid for the duration of this call.
+    unsafe {
+        gio::ffi::g_application_command_line_printerr(
+            command.to_glib_none().0,
+            c"%s\n".as_ptr(),
+            message.as_ptr(),
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureMode {
+    Area,
+    Fullscreen,
+}
+
+fn capture_mode(
+    area: bool,
+    fullscreen: bool,
+    has_arguments: bool,
+) -> Result<Option<CaptureMode>, &'static str> {
+    if has_arguments {
+        return Err("Unexpected argument. Use --help for usage.");
+    }
+    match (area, fullscreen) {
+        (false, false) => Ok(None),
+        (true, false) => Ok(Some(CaptureMode::Area)),
+        (false, true) => Ok(Some(CaptureMode::Fullscreen)),
+        (true, true) => Err("Choose either --area or --fullscreen, not both."),
+    }
+}
+
+#[derive(Clone)]
+struct Home {
+    window: ApplicationWindow,
+    status: Label,
+}
+
+fn ensure_home(app: &Application, home: &RefCell<Option<Home>>) -> Home {
+    let mut home = home.borrow_mut();
+    home.get_or_insert_with(|| build_window(app)).clone()
+}
+
+fn build_window(app: &Application) -> Home {
     load_styles();
 
     let window = ApplicationWindow::builder()
@@ -109,7 +218,7 @@ fn build_window(app: &Application) {
     page.append(&footer);
 
     window.set_child(Some(&page));
-    window.present();
+    Home { window, status }
 }
 
 fn mode_button(icon: &str, title: &str, description: &str) -> Button {
@@ -143,51 +252,85 @@ fn mode_card(icon: &str, title: &str, description: &str) -> GtkBox {
 }
 
 fn open_area_selector(app: &Application, parent: &ApplicationWindow, status: &Label) {
-    let screen = match capture::ScreenImage::capture_x11() {
-        Ok(screen) => screen,
-        Err(error) => {
-            status.set_label(&error);
-            return;
-        }
-    };
+    let app = app.clone();
+    let parent = parent.clone();
+    let status = status.clone();
+    let hidden_parent = parent.clone();
+    after_home_hidden(&hidden_parent, move || {
+        let screen = match capture::ScreenImage::capture_x11() {
+            Ok(screen) => screen,
+            Err(error) => {
+                status.set_label(&error);
+                reveal_home(&parent);
+                return;
+            }
+        };
 
-    let preview_app = app.clone();
-    let preview_parent = parent.clone();
-    let preview_status = status.clone();
-    if let Err(error) = selector::open(app, parent, screen, move |crop| {
-        let retake_app = preview_app.clone();
-        let retake_parent = preview_parent.clone();
-        let retake_status = preview_status.clone();
-        show_preview(&preview_app, &preview_parent, crop, move || {
-            open_area_selector(&retake_app, &retake_parent, &retake_status)
-        });
-    }) {
-        status.set_label(&error);
-    }
+        let preview_app = app.clone();
+        let preview_parent = parent.clone();
+        let preview_status = status.clone();
+        let cancel_parent = parent.clone();
+        if let Err(error) = selector::open(
+            &app,
+            &parent,
+            screen,
+            move |crop| {
+                let retake_app = preview_app.clone();
+                let retake_parent = preview_parent.clone();
+                let retake_status = preview_status.clone();
+                show_preview(&preview_app, &preview_parent, crop, move || {
+                    open_area_selector(&retake_app, &retake_parent, &retake_status)
+                });
+            },
+            move || reveal_home(&cancel_parent),
+        ) {
+            status.set_label(&error);
+            reveal_home(&parent);
+        }
+    });
 }
 
 fn capture_full_screen(app: &Application, parent: &ApplicationWindow, status: &Label) {
-    let screen = match capture::ScreenImage::capture_x11() {
-        Ok(screen) => screen,
-        Err(error) => {
-            status.set_label(&error);
+    let app = app.clone();
+    let parent = parent.clone();
+    let status = status.clone();
+    let hidden_parent = parent.clone();
+    after_home_hidden(&hidden_parent, move || {
+        let screen = match capture::ScreenImage::capture_x11() {
+            Ok(screen) => screen,
+            Err(error) => {
+                status.set_label(&error);
+                reveal_home(&parent);
+                return;
+            }
+        };
+
+        let width = screen.width;
+        let height = screen.height;
+        let Some(crop) = screen.crop(0, 0, width, height) else {
+            status.set_label("Could not prepare the full-screen capture.");
+            reveal_home(&parent);
             return;
-        }
-    };
+        };
 
-    let width = screen.width;
-    let height = screen.height;
-    let Some(crop) = screen.crop(0, 0, width, height) else {
-        status.set_label("Could not prepare the full-screen capture.");
-        return;
-    };
-
-    let retake_app = app.clone();
-    let retake_parent = parent.clone();
-    let retake_status = status.clone();
-    show_preview(app, parent, crop, move || {
-        capture_full_screen(&retake_app, &retake_parent, &retake_status);
+        let retake_app = app.clone();
+        let retake_parent = parent.clone();
+        let retake_status = status.clone();
+        show_preview(&app, &parent, crop, move || {
+            capture_full_screen(&retake_app, &retake_parent, &retake_status);
+        });
     });
+}
+
+fn after_home_hidden(window: &ApplicationWindow, action: impl FnOnce() + 'static) {
+    window.set_visible(false);
+    gtk::glib::timeout_add_local_once(CAPTURE_HIDE_DELAY, action);
+}
+
+fn reveal_home(window: &ApplicationWindow) {
+    if !window.is_visible() {
+        window.present();
+    }
 }
 
 fn show_preview(
@@ -307,14 +450,14 @@ fn show_preview(
     let retake_action = on_retake.clone();
     retake.connect_clicked(move |_| {
         retake_window.close();
-        let on_retake = retake_action.clone();
-        gtk::glib::idle_add_local_once(move || on_retake());
+        retake_action();
     });
 
     let close_window = window.clone();
     close.connect_clicked(move |_| close_window.close());
 
     window.set_child(Some(&layout));
+    reveal_home(parent);
     window.present();
 }
 
@@ -330,8 +473,27 @@ fn png_path(mut path: std::path::PathBuf) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::png_path;
+    use super::{CaptureMode, capture_mode, png_path};
     use std::path::PathBuf;
+
+    #[test]
+    fn capture_options_select_the_requested_mode() {
+        assert_eq!(capture_mode(false, false, false), Ok(None));
+        assert_eq!(
+            capture_mode(true, false, false),
+            Ok(Some(CaptureMode::Area))
+        );
+        assert_eq!(
+            capture_mode(false, true, false),
+            Ok(Some(CaptureMode::Fullscreen))
+        );
+    }
+
+    #[test]
+    fn capture_options_reject_conflicts_and_unexpected_arguments() {
+        assert!(capture_mode(true, true, false).is_err());
+        assert!(capture_mode(false, false, true).is_err());
+    }
 
     #[test]
     fn png_path_adds_extension_when_missing() {

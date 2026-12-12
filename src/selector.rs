@@ -1,4 +1,7 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use gtk::{
     Align, Application, Box as GtkBox, Button, DrawingArea, EventControllerKey,
@@ -128,6 +131,7 @@ pub fn open(
     parent: &gtk::ApplicationWindow,
     screen: ScreenImage,
     on_capture: impl Fn(Crop) + 'static,
+    on_cancel: impl Fn() + 'static,
 ) -> Result<(), String> {
     let screen = Rc::new(screen);
     let state = Rc::new(RefCell::new(SelectionState::default()));
@@ -307,6 +311,15 @@ pub fn open(
     });
     window.add_controller(key_controller);
 
+    let cancelled = Rc::new(Cell::new(true));
+    let cancel_flag = cancelled.clone();
+    window.connect_close_request(move |_| {
+        if cancel_flag.get() {
+            on_cancel();
+        }
+        Propagation::Proceed
+    });
+
     let cancel_window = window.clone();
     cancel.connect_clicked(move |_| cancel_window.close());
 
@@ -343,6 +356,7 @@ pub fn open(
             .min(capture_screen.height as f64) as usize;
 
         if let Some(crop) = capture_screen.crop(x, y, right - x, bottom - y) {
+            cancelled.set(false);
             capture_window.close();
             on_capture(crop);
         } else {
